@@ -1,0 +1,124 @@
+name: Linux runtime
+
+# builds the Linux x86_64 runtime from source/, builds a starter app with the published
+# One CLI against it, and uploads the runtime for `one build --target linux --runtime`
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-runtime.yml
+      - source/packages/peach-engine/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-runtime-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: 'package.json'
+
+      - name: Install the GTK development packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config python3 rsync zstd \
+            libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libvte-2.91-gtk4-dev \
+            libsecret-1-dev libfontconfig-dev libgirepository-2.0-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libwayland-dev libwayland-bin wayland-protocols
+
+      # the build hashes the files Git tracks, so source/ builds as its own repository
+      - name: Prepare the source
+        run: |
+          cp -R source "$HOME/one-source"
+          cd "$HOME/one-source"
+          git init -q
+          git add -A
+          git -c user.name=ci -c user.email=ci@localhost commit -qm source
+          bun install
+
+      - name: Fetch Skia at the pinned revision
+        run: |
+          revision=$(jq -r .graphite.skiaUpstreamRevision \
+            "$HOME/one-source/packages/peach-engine/vendor/canvaskit-revisions.json")
+          git init -q "$HOME/builders/skia"
+          cd "$HOME/builders/skia"
+          git remote add origin https://skia.googlesource.com/skia.git
+          git fetch -q --depth 1 origin "$revision"
+          git checkout -q --detach FETCH_HEAD
+          # googlesource answers 429 under load. a retry keeps the finished checkouts
+          for wait in 15 30 60 120 0; do
+            python3 tools/git-sync-deps && exit 0
+            sleep "$wait"
+          done
+          exit 1
+
+      - name: Restore the compiled Skia
+        id: skia
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/builders/canvaskit
+          key: linux-skia-${{ runner.arch }}-${{ hashFiles('source/packages/peach-engine/skia/**', 'source/packages/peach-engine/native/**/*.h', 'source/packages/peach-engine/vendor/canvaskit-revisions.json', 'source/packages/peach-engine/core-abi/closure/*') }}
+
+      - name: Compile Skia
+        working-directory: /home/runner/one-source
+        run: bun packages/peach-engine/core-abi/closure/prepare-native.ts host
+
+      # saved before the runtime builds, so a failure there keeps the long compile
+      - name: Save the compiled Skia
+        if: steps.skia.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/builders/canvaskit
+          key: ${{ steps.skia.outputs.cache-primary-key }}
+
+      - name: Build the Linux runtime
+        working-directory: /home/runner/one-source
+        run: |
+          bun packages/peach-engine/core-abi/linux/build.ts \
+            --out "$RUNNER_TEMP/linux-build" \
+            --runtime-out "$RUNNER_TEMP/one-runtime-linux-x64" \
+            --node-api-headers "$(dirname "$(dirname "$(command -v node)")")/include/node"
+
+      - name: Build a starter app with the runtime
+        run: |
+          version=$(jq -r .version packages/one/package.json)
+          curl -fsSL https://onestack.dev/install.sh | ONE_VERSION="$version" ONE_NO_MODIFY_PATH=1 sh
+          cd "$RUNNER_TEMP"
+          "$HOME/.local/bin/one" create starter
+          cd starter
+          "$HOME/.local/bin/one" build --target linux \
+            --runtime "$RUNNER_TEMP/one-runtime-linux-x64" --outdir ./build-linux
+          test -x ./build-linux/linux/run
+
+      # a tar keeps the host executable, which the artifact zip does not
+      - name: Pack the runtime
+        run: tar -czf one-runtime-linux-x64.tar.gz -C "$RUNNER_TEMP" one-runtime-linux-x64
+
+      - name: Upload the runtime
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: one-runtime-linux-x64
+          path: one-runtime-linux-x64.tar.gz
+          if-no-files-found: error
